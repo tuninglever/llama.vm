@@ -164,16 +164,6 @@ namespace llama_vm {
         }
     }
 
-    bool pager::impl::data_exists(size_t page_id) const {
-        const page & pg = pages[page_id];
-        if (pg.written || resident(page_id, tier::ram) || resident(page_id, tier::vram)) {
-            return true;
-        }
-        // the recovered bitmap is only trustworthy once it is known to describe this
-        // exact page table (swap_ensure_ready settles it lazily)
-        return swap_fd >= 0 && swap_reused && swap_file_pages == pages.size() && swap_bit(page_id);
-    }
-
     static uint8_t lru_flag(tier t) {
         return t == tier::ram ? 1 : 2;
     }
@@ -269,9 +259,7 @@ namespace llama_vm {
         for (int pass = 0; pass < 2; ++pass) {
             for (auto it = lru.rbegin(); it != lru.rend(); ++it) {
                 const size_t v = *it;
-                // host pages have no backing file and cannot be re-faulted, so they
-                // are never evicted (treat them like pinned pages)
-                if (pages[v].pin_count > 0 || regions[page_region[v]].is_host) {
+                if (pages[v].pin_count > 0) {
                     continue;
                 }
                 const size_t base  = ar.alloc_base(slice_off(v, t));
@@ -287,7 +275,7 @@ namespace llama_vm {
                     if (ou < base || ou >= base + bsize) {
                         continue;
                     }
-                    if (pages[u].pin_count > 0 || regions[page_region[u]].is_host) {
+                    if (pages[u].pin_count > 0) {
                         blocked = true;
                         break;
                     }
@@ -382,7 +370,7 @@ namespace llama_vm {
             size_t victim = SIZE_MAX;
             for (auto it = lru_of(t).rbegin(); it != lru_of(t).rend(); ++it) {
                 const size_t v = *it;
-                if (pages[v].pin_count > 0 || pages[v].dirty || regions[page_region[v]].is_host) {
+                if (pages[v].pin_count > 0 || pages[v].dirty) {
                     continue;
                 }
                 if (!resident(v, o)) {
@@ -404,8 +392,7 @@ namespace llama_vm {
                     if (ou < base || ou >= base + bsize) {
                         continue;
                     }
-                    if (pages[u].pin_count > 0 || pages[u].dirty || regions[page_region[u]].is_host
-                        || !resident(u, o)) {
+                    if (pages[u].pin_count > 0 || pages[u].dirty || !resident(u, o)) {
                         blocked = true;
                         break;
                     }
@@ -474,18 +461,6 @@ namespace llama_vm {
             st.n_swap_in++;
             st.n_fault++;
             st.bytes_swap_in += pg.size;
-        } else if (regions[page_region[page_id]].is_host) {
-            // host region: no backing file; the arena slot is empty and the caller
-            // (write() / the buffer's set_tensor) fills it. nothing to load
-            (void) off;
-        } else if (regions[page_region[page_id]].is_captured) {
-            // captured region: no backing file. a page that has never been written has
-            // an empty arena slot that the caller (write()) fills in. a page that has
-            // been written must have been loaded by an earlier branch (other tier,
-            // same tier, or the swap file), so reaching here means the data is gone
-            require(!pg.written, "captured page data is missing: it was written in but no "
-                                 "tier or swap file holds it (configure cfg.swap_file to "
-                                 "page captured regions larger than the tiers)");
         } else {
             const int fd = region_fd_for(page_id);
             if (t == tier::ram) {
@@ -505,15 +480,8 @@ namespace llama_vm {
 
     void * pager::impl::load_into(size_t page_id, tier t) {
         auto & ar = arena_of(t);
-        size_t off;
-        if (regions[page_region[page_id]].is_host) {
-            // host page: fixed linear mapping so that base + virtual_offset is the
-            // data location (matches a ggml buffer's tensor placement); no arena
-            off = page_starts[page_id];
-        } else {
-            off = ar.alloc(pages[page_id].size);
-            require(off != SIZE_MAX, "out of space in tier");
-        }
+        const size_t off = ar.alloc(pages[page_id].size);
+        require(off != SIZE_MAX, "out of space in tier");
         load_into_at(page_id, t, off);
         set_resident(page_id, t, off);
         lru_touch(t, page_id);
@@ -716,95 +684,6 @@ namespace llama_vm {
         // table is complete, so it is not touched here
     }
 
-    void pager::attach_host_region(const std::string & name, size_t size,
-                                    const int64_t * ne, int32_t ggml_type) {
-        std::lock_guard<std::mutex> lock(p->mutex);
-        require(size > 0, "empty region");
-        require(p->tensor_by_name.count(name) == 0, "region name already in use");
-        // a host region has no file; it must fit in the RAM tier so it is never evicted
-        require(p->cfg.ram_capacity >= size,
-                "host region exceeds the RAM tier capacity (it cannot be evicted or paged)");
-
-        const size_t rid = p->regions.size();
-        region r;
-        r.name    = name;
-        r.size    = size;
-        r.fd      = -1;
-        r.is_host = true;
-        p->regions.push_back(std::move(r));
-
-        tensor_info ti;
-        ti.name       = name;
-        ti.size       = size;
-        if (ne != nullptr) {
-            for (int i = 0; i < 4; ++i) {
-                ti.ne[i] = ne[i];
-            }
-        }
-        ti.ggml_type  = ggml_type;
-        ti.page_begin = p->pages.size();
-        ti.vaddr      = p->virtual_size;
-
-        for (size_t b = 0; b < size; b += p->cfg.page_size) {
-            page pg;
-            pg.size        = std::min(p->cfg.page_size, size - b);
-            p->page_starts.push_back(p->virtual_size);
-            p->virtual_size += pg.size;
-            p->pages.push_back(std::move(pg));
-            p->page_region.push_back(rid);
-            p->lru_ram_it.emplace_back();
-            p->lru_vram_it.emplace_back();
-            p->lru_flags.push_back(0);
-        }
-        ti.page_end = p->pages.size();
-        const size_t tid = p->tensors.size();
-        p->tensors.push_back(std::move(ti));
-        p->tensor_by_name[name] = tid;
-    }
-
-    void pager::attach_captured_region(const std::string & name, size_t size,
-                                       const int64_t * ne, int32_t ggml_type) {
-        std::lock_guard<std::mutex> lock(p->mutex);
-        require(size > 0, "empty region");
-        require(p->tensor_by_name.count(name) == 0, "region name already in use");
-
-        const size_t rid = p->regions.size();
-        region r;
-        r.name        = name;
-        r.size        = size;
-        r.fd          = -1;
-        r.is_captured = true;
-        p->regions.push_back(std::move(r));
-
-        tensor_info ti;
-        ti.name       = name;
-        ti.size       = size;
-        if (ne != nullptr) {
-            for (int i = 0; i < 4; ++i) {
-                ti.ne[i] = ne[i];
-            }
-        }
-        ti.ggml_type  = ggml_type;
-        ti.page_begin = p->pages.size();
-        ti.vaddr      = p->virtual_size;
-
-        for (size_t b = 0; b < size; b += p->cfg.page_size) {
-            page pg;
-            pg.size        = std::min(p->cfg.page_size, size - b);
-            p->page_starts.push_back(p->virtual_size);
-            p->virtual_size += pg.size;
-            p->pages.push_back(std::move(pg));
-            p->page_region.push_back(rid);
-            p->lru_ram_it.emplace_back();
-            p->lru_vram_it.emplace_back();
-            p->lru_flags.push_back(0);
-        }
-        ti.page_end = p->pages.size();
-        const size_t tid = p->tensors.size();
-        p->tensors.push_back(std::move(ti));
-        p->tensor_by_name[name] = tid;
-    }
-
     void * pager::tier_base(tier t) const {
         std::lock_guard<std::mutex> lock(p->mutex);
         if (t == tier::ram) {
@@ -973,14 +852,6 @@ namespace llama_vm {
         }
         p->st.n_resolve++;
 
-        const region & r = p->regions[p->page_region[ti->page_begin]];
-        if (r.is_captured) {
-            for (size_t pid = ti->page_begin; pid < ti->page_end; ++pid) {
-                require(p->data_exists(pid),
-                        "tensor_data of a captured tensor before it was written in");
-            }
-        }
-
         const size_t off = p->gather_block(ti->page_begin, ti->page_end, t);
         return p->base_of(t) + off;
     }
@@ -997,14 +868,6 @@ namespace llama_vm {
         require(size > 0, "empty range");
         require(offset + size <= ti->size, "range out of bounds");
         p->st.n_resolve++;
-
-        const region & r = p->regions[p->page_region[ti->page_begin]];
-        if (r.is_captured) {
-            for (size_t pid = ti->page_begin; pid < ti->page_end; ++pid) {
-                require(p->data_exists(pid),
-                        "tensor_data_range of a captured tensor before it was written in");
-            }
-        }
 
         // the pages covering [offset, offset+size); rel is the byte offset of `offset`
         // within the first page, so the returned pointer lands exactly on the range
@@ -1041,11 +904,6 @@ namespace llama_vm {
                 src = p->scratch;
                 p->lru_touch(tier::vram, pid);
             } else {
-                const region & r = p->regions[p->page_region[pid]];
-                if (r.is_captured && !p->data_exists(pid)) {
-                    throw std::runtime_error("read of a captured page before its data was "
-                                             "written in (write() the region first)");
-                }
                 const tier t = p->ram_base != nullptr ? tier::ram : tier::vram;
                 p->ensure_capacity(t, p->pages[pid].size);
                 p->load_into(pid, t);
@@ -1098,8 +956,7 @@ namespace llama_vm {
                 }
             }
             p->lru_touch(t, pid);
-            pg.dirty   = true;
-            pg.written = true;
+            pg.dirty = true;
             done += n;
         }
         return len;

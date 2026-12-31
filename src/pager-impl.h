@@ -27,11 +27,8 @@ namespace llama_vm {
 
         // dirty: data in tiers is newer than the source file and the swap file
         // from_swap: canonical copy lives in the swap file (not the source file)
-        // written: a captured page has had its data written in (it then exists in a
-        // tier or in the swap file and can be faulted back in)
         bool dirty     = false;
         bool from_swap = false;
-        bool written   = false;
 
         // pin is reference-counted: pin() increments and unpin() decrements, so
         // independent pins (e.g. the same page faulted for two batches) stack
@@ -49,13 +46,6 @@ namespace llama_vm {
         size_t      file_offset = 0;
         size_t      size        = 0;
         int         fd          = -1;
-        // host region: no backing file; the data is written in (eg. a ggml buffer)
-        // and must never be evicted, so the tier capacity must cover the whole region
-        bool        is_host     = false;
-        // captured region: no backing file, but the data is written in (eg. weights
-        // captured by a GPU buffer at load time) and the region is paged like a
-        // file-backed one: pages may be evicted, a dirty last copy is swapped out
-        bool        is_captured = false;
     };
 
     struct vram_tier {
@@ -187,11 +177,6 @@ namespace llama_vm {
         bool resident(size_t page_id, tier t) const;
         size_t slice_off(size_t page_id, tier t) const;
         void set_resident(size_t page_id, tier t, size_t off);
-        // the page's data exists somewhere: written in this session, resident in a
-        // tier, or (after a restart, when the in-memory written flag is gone) held in
-        // the swap file per the validity bitmap the constructor recovered
-        bool data_exists(size_t page_id) const;
-
         // gather pages [a, b) of tier t into one contiguous arena block; returns the
         // tier offset of the block's first byte (page a's data). every covered page
         // becomes resident in the block (already-resident pages are reused). caller

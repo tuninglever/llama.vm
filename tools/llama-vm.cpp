@@ -39,7 +39,7 @@ static void usage() {
         "options:\n"
         "  --ram SIZE       RAM tier capacity (default 64M), 0 disables the tier\n"
         "  --vram SIZE      VRAM tier capacity (default 0 = disabled)\n"
-        "  --backend NAME   vram backend: auto | hip | cuda | vulkan | cpu (default auto)\n"
+        "  --backend NAME   vram backend: hip | rocm | auto | cpu (test-only) (default hip)\n"
         "  --page SIZE      page size (default 4M)\n"
         "  --swap FILE      swap file path (default /tmp/llama-vm-swap)\n"
         "  --no-swap        disable swapping\n"
@@ -61,6 +61,8 @@ static size_t parse_size(const std::string & s, const char * what) {
                 case 'K': case 'k': mult = 1024; break;
                 case 'M': case 'm': mult = 1024 * 1024; break;
                 case 'G': case 'g': mult = 1024 * 1024 * 1024; break;
+                case 'T': case 't': mult = 1024ULL * 1024 * 1024 * 1024; break;
+                case 'P': case 'p': mult = 1024ULL * 1024 * 1024 * 1024 * 1024; break;
                 default:
                     std::fprintf(stderr, "bad %s size: %s\n", what, s.c_str());
                     std::exit(2);
@@ -78,7 +80,7 @@ struct args {
     std::string cmd;
     size_t ram = 64 * 1024 * 1024;
     size_t vram = 0;
-    std::string backend = "auto";
+    std::string backend = "hip";
     size_t page = 4 * 1024 * 1024;
     std::string swap = "/tmp/llama-vm-swap";
     bool no_swap = false;

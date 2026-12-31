@@ -87,7 +87,6 @@ static inline void vm_clear_env() {
         "LLAMA_VM_GGUF",
         "LLAMA_VM_GPU",
         "LLAMA_VM_GGML_PAGE_SIZE",
-        "LLAMA_VM_BACKEND_DIR",
         "LLAMA_VM_VRAM_DIRECT_IO",
         "LLAMA_VM_DEBUG",
     };

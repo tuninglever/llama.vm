@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Alfred Leung
 //
-// VRAM tier backend implementation: initializes ggml backend buffers for
-// various GPU architectures (HIP, CUDA, Vulkan, CPU) and manages device
-// memory allocation and data transfers.
+// VRAM tier backend implementation: initializes a ggml backend buffer on a
+// ROCm (HIP) device (the window) and manages device memory allocation and
+// data transfers. "cpu" is a test-only host buffer, not a production path.
 
 #include "vram.h"
 #include "pager-impl.h"
@@ -32,15 +32,14 @@ namespace llama_vm {
             return false;
         }
 
-        // allow loading backend libraries (e.g. libggml-hip.so) from a separate build tree
-        const char * backend_dir = std::getenv("LLAMA_VM_BACKEND_DIR");
-        if (backend_dir != nullptr && backend_dir[0] != '\0') {
-            ggml_backend_load_all_from_path(backend_dir);
-        }
-
-        // ggml_backend_init_by_name matches a *device* name (e.g. "ROCm0"), so enumerate
-        // the devices and pick one whose name has the requested prefix. A HIP build
-        // reports its device as "ROCm" (GGML_CUDA_NAME); the APU case is an iGPU.
+        // ROCm only: the window lives on a HIP/ROCm device. ggml_backend_init_by_name
+        // matches a *device* name (e.g. "ROCm0"), so enumerate the devices and pick
+        // one whose name has the requested prefix. A HIP build reports its device
+        // as "ROCm"; the APU case is an iGPU (HMM). "auto" and "hip"/"rocm" select
+        // the first ROCm/HIP device; an exact device name (e.g. "ROCm1") selects
+        // that device. "cpu" is an explicit test-only host buffer, never a
+        // production fallback: the inner compute backend must already be loaded
+        // (llama.cpp built with GGML_HIP=ON).
         auto find_backend = [](const char * prefix) -> struct ggml_backend * {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -51,38 +50,28 @@ namespace llama_vm {
             }
             return nullptr;
         };
-        // an exact device name (eg. "CUDA1") selects that specific device; the plain
-        // backend names below select the first device of the type
-        auto find_exact = [](const char * name) -> struct ggml_backend * {
-            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-                const char * nm = ggml_backend_dev_name(dev);
-                if (nm != nullptr && std::strcmp(nm, name) == 0) {
-                    return ggml_backend_init_by_name(nm, nullptr);
-                }
+        auto find_rocm = [&]() -> struct ggml_backend * {
+            struct ggml_backend * b = find_backend("ROCm");
+            if (b == nullptr) {
+                b = find_backend("HIP");
             }
-            return nullptr;
+            return b;
         };
         struct ggml_backend * backend = nullptr;
-        const bool is_backend_name = cfg.vram_backend == "auto" || cfg.vram_backend == "hip"
-            || cfg.vram_backend == "cuda" || cfg.vram_backend == "vulkan" || cfg.vram_backend == "cpu";
-        if (!is_backend_name) {
-            backend = find_exact(cfg.vram_backend.c_str());
-        } else if (cfg.vram_backend == "auto") {
-            backend = ggml_backend_init_best();
-        } else if (cfg.vram_backend == "hip") {
-            backend = find_backend("ROCm");
-            if (backend == nullptr) {
-                backend = find_backend("HIP");
-            }
-        } else if (cfg.vram_backend == "cuda") {
-            backend = find_backend("CUDA");
-        } else if (cfg.vram_backend == "vulkan") {
-            backend = find_backend("Vulkan");
+        if (cfg.vram_backend == "hip" || cfg.vram_backend == "rocm" || cfg.vram_backend == "auto") {
+            backend = find_rocm();
         } else if (cfg.vram_backend == "cpu") {
             backend = find_backend("CPU");
         } else {
-            return false;
+            // exact device name (e.g. "ROCm1")
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                const char * nm = ggml_backend_dev_name(dev);
+                if (nm != nullptr && std::strcmp(nm, cfg.vram_backend.c_str()) == 0) {
+                    backend = ggml_backend_init_by_name(nm, nullptr);
+                    break;
+                }
+            }
         }
         if (backend == nullptr) {
             return false;

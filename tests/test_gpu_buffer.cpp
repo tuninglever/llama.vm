@@ -2,38 +2,112 @@
 // Copyright (C) 2026 Alfred Leung
 
 #include "llama_vm/llama_vm.h"
-#include "ggml_buffer.h"
+#include "ggml_buffer_gpu.h"
 
 #include "test-common.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 
-// End-to-end test of the LLAMA_VM_GPU weight buffer + wrapper backend, with the
-// inner compute backend set to CPU (LLAMA_VM_GPU=cpu) so it runs without a GPU:
-// weights larger than the VRAM window are captured at load time into a small RAM
-// tier (+ swap), then faulted into the window op by op while a real graph computes.
+// End-to-end test of the LLAMA_VM_GPU weight buffer + wrapper backend in
+// file mode, with the inner compute backend set to CPU (LLAMA_VM_GPU=cpu,
+// test-only) so it runs without a GPU. The test writes a small synthetic
+// GGUF, then weights larger than the VRAM window fault straight from the
+// file op by op while a real graph computes.
 //
-// Part 1 (below) exercises the whole-tensor fault path. Part 2 exercises the
-// MoE expert-slice path: a view into a weight tensor that is *larger* than the
+// Part 1 exercises the whole-tensor fault path. Part 2 exercises the MoE
+// expert-slice path: a view into a weight tensor that is *larger* than the
 // VRAM window computes because the wrapper faults only the view's pages via
 // tensor_data_range, and the pages outside the slice never become resident.
 
 using namespace llama_vm;
 
-int main() {
-    const size_t PAGE  = 16 * 1024;
-    const size_t WSIZE = 64 * 1024; // each weight: 4 pages
-    const size_t N_W   = 4;
+static const size_t PAGE  = 16 * 1024;
+static const size_t WSIZE = 64 * 1024; // each weight: 4 pages
+static const size_t N_W   = 4;
+static const size_t BIGSZ = 3 * PAGE;  // 3 pages = 48 KiB
+static const size_t SLICEOFF = PAGE;   // the slice is the last two pages [16K, 48K)
+static const size_t SLICESZ  = 2 * PAGE;
 
-    vm_clear_env(); // an ambient LLAMA_VM_GGUF would put the buffer in file mode
-    setenv("LLAMA_VM_GPU", "cpu", 1);
-    setenv("LLAMA_VM_VRAM", "128K", 1);   // window: holds two weights, not all four
-    setenv("LLAMA_VM_RAM", "64K", 1);     // capture tier: holds one weight
+static std::vector<std::vector<uint8_t>> wdata;
+static std::vector<uint8_t> bigdata;
+
+// write a synthetic GGUF holding w0..w3 (WSIZE each) and big (BIGSZ), with
+// deterministic contents; returns false on any failure
+static bool write_model_gguf(const std::string & path) {
+    struct ggml_init_params params = {256 * ggml_tensor_overhead(), nullptr, true};
+    struct ggml_context * ctx = ggml_init(params);
+    if (ctx == nullptr) {
+        return false;
+    }
+    std::vector<struct ggml_tensor *> tensors;
+    auto add_tensor = [&](const char * name, size_t bytes) {
+        struct ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(bytes / 4));
+        if (t == nullptr) {
+            return false;
+        }
+        ggml_set_name(t, name);
+        tensors.push_back(t);
+        return true;
+    };
+    wdata.clear();
+    for (size_t i = 0; i < N_W; ++i) {
+        wdata.emplace_back(WSIZE);
+        float * wf = reinterpret_cast<float *>(wdata.back().data());
+        for (size_t j = 0; j < WSIZE / 4; ++j) {
+            wf[j] = 0.001f * static_cast<float>((j * 7 + i * 131) % 997);
+        }
+        if (!add_tensor(("w" + std::to_string(i)).c_str(), WSIZE)) {
+            return false;
+        }
+    }
+    bigdata.resize(BIGSZ);
+    float * bf = reinterpret_cast<float *>(bigdata.data());
+    for (size_t j = 0; j < BIGSZ / 4; ++j) {
+        bf[j] = 0.001f * static_cast<float>((j * 13) % 991);
+    }
+    if (!add_tensor("big", BIGSZ)) {
+        return false;
+    }
+
+    ggml_backend_t cpu = ggml_backend_dev_init(ggml_backend_dev_by_name("CPU"), nullptr);
+    if (cpu == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_t abuf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    if (abuf == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const std::vector<uint8_t> & data = i < N_W ? wdata[i] : bigdata;
+        ggml_backend_tensor_set(tensors[i], data.data(), 0, data.size());
+    }
+
+    struct gguf_context * g = gguf_init_empty();
+    if (g == nullptr) {
+        return false;
+    }
+    for (struct ggml_tensor * t : tensors) {
+        gguf_add_tensor(g, t);
+    }
+    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    gguf_free(g);
+    ggml_backend_buffer_free(abuf);
+    ggml_backend_free(cpu);
+    ggml_free(ctx);
+    return ok;
+}
+
+int main() {
+    vm_clear_env(); // an ambient LLAMA_VM_* would change the buffer's mode
+    const std::string model = "/tmp/llama-vm-test-gpu-model.gguf";
+    std::remove(model.c_str());
+    VM_CHECK(write_model_gguf(model));
+
+    setenv("LLAMA_VM_GPU", "cpu", 1); // test-only inner compute backend
+    setenv("LLAMA_VM_GGUF", model.c_str(), 1);
     setenv("LLAMA_VM_GGML_PAGE_SIZE", "16384", 1);
-    const std::string swap = "/tmp/llama_vm_test_gpu.swap";
-    setenv("LLAMA_VM_SWAP", swap.c_str(), 1);
-    std::remove(swap.c_str());
 
     // --------------------------- backend / device -------------------------
     ggml_backend_reg_t reg = ggml_gpu_reg();
@@ -58,8 +132,10 @@ int main() {
     VM_CHECK(std::strcmp(ggml_backend_buft_name(ggml_backend_dev_buffer_type(mem)), "LLAMA_VM_GPU") == 0);
     VM_CHECK(!ggml_backend_dev_supports_op(mem, nullptr));
 
-    // ------------------------------ buffer --------------------------------
-    // place the weights where ggml's allocator would: padded, 32-byte aligned
+    // ------------------------------ buffer ---------------------------------
+    // window: holds two weights, not all four; file mode, no RAM tier (the
+    // CPU window is host-accessible) and no swap
+    setenv("LLAMA_VM_VRAM", "128K", 1);
     struct ggml_init_params params = {1024 * 1024, nullptr, true};
     struct ggml_context * ctx = ggml_init(params);
     VM_CHECK(ctx != nullptr);
@@ -70,7 +146,7 @@ int main() {
     for (size_t i = 0; i < N_W; ++i) {
         w[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_elem);
         VM_CHECK(w[i] != nullptr);
-        std::snprintf(w[i]->name, sizeof(w[i]->name), "w%zu", i);
+        ggml_set_name(w[i], ("w" + std::to_string(i)).c_str());
         total += (ggml_nbytes(w[i]) + 31) & ~(size_t) 31;
     }
 
@@ -83,30 +159,17 @@ int main() {
 
     const pager * pg = gpu_buffer_pager(buf);
     VM_CHECK(pg != nullptr);
+    VM_CHECK(pg->find_tensor("w0") != nullptr);
+    VM_CHECK(pg->find_tensor("w3") != nullptr);
 
     size_t off = 0;
-    std::vector<std::vector<uint8_t>> wdata(N_W);
     for (size_t i = 0; i < N_W; ++i) {
         off = (off + 31) & ~(size_t) 31;
         enum ggml_status st = ggml_backend_tensor_alloc(buf, w[i], static_cast<char *>(base) + off);
         VM_CHECK(st == GGML_STATUS_SUCCESS);
         VM_CHECK(w[i]->data == static_cast<char *>(base) + off);
         off += (ggml_nbytes(w[i]) + 31) & ~(size_t) 31;
-
-        // capture the weight: the RAM tier (64 KiB) overflows, pages go to swap
-        wdata[i].resize(ggml_nbytes(w[i]));
-        float * wf = reinterpret_cast<float *>(wdata[i].data());
-        for (size_t j = 0; j < n_elem; ++j) {
-            wf[j] = 0.001f * static_cast<float>((j * 7 + i * 131) % 997);
-        }
-        ggml_backend_tensor_set(w[i], wdata[i].data(), 0, wdata[i].size());
     }
-    VM_CHECK(pg->find_tensor("w0") != nullptr);
-    VM_CHECK(pg->find_tensor("w3") != nullptr);
-
-    const stats after_load = pg->get_stats();
-    VM_CHECK(after_load.n_evict > 0);    // the RAM tier recycled during capture
-    VM_CHECK(after_load.n_swap_out > 0); // dirty pages were swapped out
 
     // ------------------------------ graph ---------------------------------
     // t1  = w0 + w1
@@ -183,15 +246,13 @@ int main() {
 
     // ------------------------------ stats ---------------------------------
     const stats stt = pg->get_stats();
-    std::printf("  GPU buffer pager stats: resolve=%llu faults=%llu tier_copy=%llu "
-                "evicts=%llu swap_in=%llu swap_out=%llu\n",
+    std::printf("  GPU buffer pager stats: resolve=%llu faults=%llu tier_copy=%llu evicts=%llu\n",
                 (unsigned long long) stt.n_resolve,
                 (unsigned long long) stt.n_fault,
                 (unsigned long long) stt.n_tier_copy,
-                (unsigned long long) stt.n_evict,
-                (unsigned long long) stt.n_swap_in,
-                (unsigned long long) stt.n_swap_out);
-    VM_CHECK(stt.n_swap_in > 0); // weights were re-faulted from the swap file
+                (unsigned long long) stt.n_evict);
+    VM_CHECK(stt.n_fault > 0); // weights faulted from the GGUF file
+    VM_CHECK(stt.n_evict > 0); // the window (two weights) recycled during compute
 
     // ------------------------------ teardown ------------------------------
     ggml_backend_free(wb);
@@ -200,28 +261,12 @@ int main() {
     ggml_free(ctx);
     ggml_backend_buffer_free(buf);
 
-    std::remove(swap.c_str());
-    unsetenv("LLAMA_VM_GPU");
-    unsetenv("LLAMA_VM_VRAM");
-    unsetenv("LLAMA_VM_RAM");
-    unsetenv("LLAMA_VM_SWAP");
-    unsetenv("LLAMA_VM_GGML_PAGE_SIZE");
-
     // ------------------- part 2: MoE expert slice (view) path -------------------
     // a weight tensor bigger than the VRAM window, faulted as just a slice: the
     // wrapper must fault only the view's pages via tensor_data_range, so a graph
     // that reads a slice of an over-window tensor computes, and the pages outside
     // the slice never become resident in the window.
-    const size_t PAGE2  = 16 * 1024;
-    const size_t BIGSZ  = 3 * PAGE2; // 3 pages = 48 KiB, larger than the window
-    const size_t SLICEOFF = PAGE2;   // the slice is the last two pages [16K, 48K)
-    const size_t SLICESZ  = 2 * PAGE2;
-
-    setenv("LLAMA_VM_GPU", "cpu", 1);
-    setenv("LLAMA_VM_VRAM", "32K", 1);      // window: 2 pages, holds the slice, not the tensor
-    setenv("LLAMA_VM_RAM", "64K", 1);       // capture tier holds the whole tensor (no swap)
-    setenv("LLAMA_VM_GGML_PAGE_SIZE", "16384", 1);
-    unsetenv("LLAMA_VM_SWAP");
+    setenv("LLAMA_VM_VRAM", "32K", 1); // window: 2 pages, holds the slice, not the tensor
 
     struct ggml_init_params p2 = {1024 * 1024, nullptr, true};
     struct ggml_context * ctx2 = ggml_init(p2);
@@ -229,7 +274,7 @@ int main() {
 
     struct ggml_tensor * big = ggml_new_tensor_1d(ctx2, GGML_TYPE_F32, BIGSZ / 4);
     VM_CHECK(big != nullptr);
-    std::snprintf(big->name, sizeof(big->name), "big");
+    ggml_set_name(big, "big");
 
     ggml_backend_buffer_t buf2 = ggml_backend_buft_alloc_buffer(buft, BIGSZ);
     VM_CHECK(buf2 != nullptr);
@@ -237,15 +282,6 @@ int main() {
     VM_CHECK(pg2 != nullptr);
     enum ggml_status st2 = ggml_backend_tensor_alloc(buf2, big, ggml_backend_buffer_get_base(buf2));
     VM_CHECK(st2 == GGML_STATUS_SUCCESS);
-
-    // capture the whole tensor
-    std::vector<uint8_t> bigdata(BIGSZ);
-    float * bf = reinterpret_cast<float *>(bigdata.data());
-    for (size_t j = 0; j < BIGSZ / 4; ++j) {
-        bf[j] = 0.001f * static_cast<float>((j * 13) % 991);
-    }
-    ggml_backend_tensor_set(big, bigdata.data(), 0, BIGSZ);
-    VM_CHECK(pg2->find_tensor("big") != nullptr);
 
     // a view over the last two pages; set its buffer so the wrapper recognizes it
     // (ggml leaves view->buffer NULL until ggml-alloc assigns the base's buffer)
@@ -309,8 +345,9 @@ int main() {
 
     unsetenv("LLAMA_VM_GPU");
     unsetenv("LLAMA_VM_VRAM");
-    unsetenv("LLAMA_VM_RAM");
+    unsetenv("LLAMA_VM_GGUF");
     unsetenv("LLAMA_VM_GGML_PAGE_SIZE");
+    std::remove(model.c_str());
 
     std::printf("test_gpu_buffer: OK\n");
     return 0;

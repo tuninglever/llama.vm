@@ -8,21 +8,21 @@
 // pager's VRAM tier (the window); tensors are placed by ggml at base + offset, but
 // their data is not there until the wrapper backend faults it in.
 //
-// Two data modes:
-//   capture (default): weights written by the loader (set_tensor) are captured into
-//     the pager's RAM tier (LLAMA_VM_RAM) and swapped out (LLAMA_VM_SWAP) as it
-//     fills, so the RAM tier can be far smaller than the model.
-//   file (LLAMA_VM_GGUF=<model>): the pager is built from the GGUF file; the
-//     loader's writes are ignored and weights fault straight from the file into the
-//     VRAM window at compute time (no RAM tier or swap needed for the weights).
+// File mode only: the pager is built from the model GGUF (LLAMA_VM_GGUF, an
+// NVMe-backed file); the loader's writes are ignored and weights fault straight
+// from the file into the window at compute time. On an iGPU (HMM unified
+// memory) the pager reads the file straight into the window with no RAM tier;
+// on a discrete ROCm device the RAM tier (default: one window) stages copies.
+// Weights are read-only, so there is no capture mode and no swap on this path.
 //
-// The wrapper backend presents the inner compute backend (HIP/CUDA/Vulkan/CPU,
-// chosen by LLAMA_VM_GPU) to llama.cpp. Its graph_compute splits the graph into
-// batches: the longest run of consecutive ops whose unique weight tensors fit in
-// the VRAM window. For each batch it faults those weights into the window (pager
-// tensor_data), re-points tensor->data at the contiguous window blocks, and computes
-// the batch as one real graph on the inner backend. Weights of an earlier batch may
-// then be evicted, so the window only needs to hold one batch's weights (plus nothing
+// The wrapper backend presents the inner compute backend (ROCm/HIP, chosen by
+// LLAMA_VM_GPU=hip|rocm, default hip; "cpu" is test-only) to llama.cpp. Its
+// graph_compute splits the graph into batches: the longest run of consecutive
+// ops whose unique weight tensors fit in the VRAM window. For each batch it
+// faults those weights into the window (pager tensor_data), re-points
+// tensor->data at the contiguous window blocks, and computes the batch as one
+// real graph on the inner backend. Weights of an earlier batch may then be
+// evicted, so the window only needs to hold one batch's weights (plus nothing
 // else: activations live in the inner buft).
 
 #include "ggml-backend-impl.h"
@@ -34,7 +34,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <filesystem>
 #include <cstring>
 #include <cstdlib>
 #include <map>
@@ -62,22 +61,19 @@ namespace {
         return 4 * 1024 * 1024;
     }
 
-    // inner (compute) backend: "auto" | "hip" | "cuda" | "vulkan" | "cpu"
+    // inner (compute) backend: "hip" | "rocm" | "auto" (first ROCm/HIP device),
+    // optionally followed by a device index (e.g. "hip1"); "cpu" is test-only
     std::string gpu_target() {
         const char * e = std::getenv("LLAMA_VM_GPU");
         if (e != nullptr && e[0] != '\0') {
             return e;
         }
-        return "auto";
+        return "hip";
     }
 
-    // the buffer's context: the pager, the mode, and (capture mode) the tensor
-    // name -> pager virtual address translation (ggml offsets have padding gaps,
-    // the pager's virtual space is packed)
+    // the buffer's context: the pager (built from the GGUF file)
     struct ctx {
         pager * pg = nullptr;
-        bool    file_mode = false;
-        std::map<std::string, size_t> vaddr; // capture mode only
     };
 
     // probe whether a buffer from the given backend is writable from the host CPU
@@ -169,22 +165,12 @@ namespace {
         ctx * c = buf_ctx(buffer);
         const struct ggml_tensor * base = tensor->view_src != nullptr ? tensor->view_src : tensor;
         const char * name = ggml_get_name(base);
-        size_t vaddr;
-        if (c->file_mode) {
-            const tensor_info * ti = c->pg->find_tensor(name);
-            if (ti == nullptr) {
-                throw std::runtime_error(std::string("llama.vm GPU buffer: tensor '") + name
-                    + "' not found in the LLAMA_VM_GGUF model file");
-            }
-            vaddr = ti->vaddr;
-        } else {
-            auto it = c->vaddr.find(name);
-            if (it == c->vaddr.end()) {
-                throw std::runtime_error(std::string("llama.vm GPU buffer: tensor '") + name
-                    + "' was not placed in the buffer");
-            }
-            vaddr = it->second;
+        const tensor_info * ti = c->pg->find_tensor(name);
+        if (ti == nullptr) {
+            throw std::runtime_error(std::string("llama.vm GPU buffer: tensor '") + name
+                + "' not found in the LLAMA_VM_GGUF model file");
         }
+        size_t vaddr = ti->vaddr;
         if (tensor->view_src != nullptr) {
             vaddr += tensor->view_offs;
         }
@@ -192,24 +178,12 @@ namespace {
     }
 
     enum ggml_status buf_init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
-        ctx * c = buf_ctx(buffer);
         if (tensor->view_src != nullptr) {
             return GGML_STATUS_SUCCESS; // the base tensor carries the region
         }
-        if (c->file_mode) {
-            if (c->pg->find_tensor(ggml_get_name(tensor)) == nullptr) {
-                std::fprintf(stderr, "llama.vm GPU buffer: tensor '%s' not found in the "
-                                     "LLAMA_VM_GGUF model file\n", ggml_get_name(tensor));
-                return GGML_STATUS_FAILED;
-            }
-            return GGML_STATUS_SUCCESS;
-        }
-        const int64_t ne[4] = {tensor->ne[0], tensor->ne[1], tensor->ne[2], tensor->ne[3]};
-        try {
-            c->vaddr[ggml_get_name(tensor)] = c->pg->virtual_size();
-            c->pg->attach_captured_region(ggml_get_name(tensor), ggml_nbytes(tensor), ne, tensor->type);
-        } catch (const std::exception & e) {
-            std::fprintf(stderr, "llama.vm GPU buffer: %s\n", e.what());
+        if (buf_pager(buffer)->find_tensor(ggml_get_name(tensor)) == nullptr) {
+            std::fprintf(stderr, "llama.vm GPU buffer: tensor '%s' not found in the "
+                                  "LLAMA_VM_GGUF model file\n", ggml_get_name(tensor));
             return GGML_STATUS_FAILED;
         }
         return GGML_STATUS_SUCCESS;
@@ -217,17 +191,15 @@ namespace {
 
     void buf_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,
                            uint8_t value, size_t offset, size_t size) {
-        std::vector<uint8_t> fill(size, value);
-        buf_pager(buffer)->write(tensor_vaddr(buffer, tensor, offset), fill.data(), size);
+        (void) buffer; (void) tensor; (void) value; (void) offset; (void) size;
+        // file mode: weights are read-only and come from the GGUF file; the
+        // loader's fill writes are ignored
     }
 
     void buf_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor,
                         const void * data, size_t offset, size_t size) {
-        ctx * c = buf_ctx(buffer);
-        if (c->file_mode) {
-            return; // the data is in the model file; it is faulted in at compute time
-        }
-        buf_pager(buffer)->write(tensor_vaddr(buffer, tensor, offset), data, size);
+        (void) buffer; (void) tensor; (void) data; (void) offset; (void) size;
+        // file mode: the data is in the model file; it is faulted in at compute time
     }
 
     void buf_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor,
@@ -253,61 +225,45 @@ namespace {
         const size_t vram_window = env_size("LLAMA_VM_VRAM");
         if (vram_window == 0) {
             std::fprintf(stderr, "llama.vm GPU buffer: LLAMA_VM_VRAM (the VRAM window in bytes, "
-                                 "eg 2G) must be set; it is the only GPU memory the pager uses\n");
+                                  "eg 2G) must be set; it is the only GPU memory the pager uses\n");
             return nullptr;
         }
 
         const char * gguf_e = std::getenv("LLAMA_VM_GGUF");
         const std::string gguf = (gguf_e != nullptr && gguf_e[0] != '\0') ? gguf_e : "";
+        if (gguf.empty()) {
+            std::fprintf(stderr, "llama.vm GPU buffer: LLAMA_VM_GGUF (path to the model GGUF, "
+                                  "first shard for split models) must be set; weights fault "
+                                  "from the model file into the VRAM window\n");
+            return nullptr;
+        }
 
         config cfg;
         cfg.page_size     = buffer_page_size();
         cfg.vram_capacity = align4k(vram_window);
         // the window must live on the same physical device as the inner compute
-        // device, so pass the inner device's exact name (eg. "CUDA1") rather than
+        // device, so pass the inner device's exact name (eg. "ROCm0") rather than
         // the bare backend name (which would pick the first device of the type)
         cfg.vram_backend  = S().inner_dev != nullptr ? ggml_backend_dev_name(S().inner_dev)
-                                                     : gpu_target();
-        cfg.prefetch      = false;
+                                                      : gpu_target();
+        // file mode: fault weights straight from the model file. when the window
+        // is host-writable (iGPU HMM) the pager reads the file straight into it
+        // (one pass) and no RAM tier is needed; otherwise the RAM tier (default:
+        // one window) stages the next batch's weights so a fault is a one-pass
+        // RAM -> VRAM copy instead of a file read + copy
+        const size_t ram = env_size("LLAMA_VM_RAM");
+        if (ram != 0) {
+            cfg.ram_capacity = align4k(ram);
+        } else if (vram_host_writable(cfg.vram_backend)) {
+            cfg.ram_capacity = 0;
+        } else {
+            cfg.ram_capacity = cfg.vram_capacity;
+        }
+        cfg.prefetch = true;
 
         pager * pg = nullptr;
         try {
-            if (!gguf.empty()) {
-                // file mode: fault weights straight from the model file. when the
-                // window is host-writable (iGPU HMM) the pager reads the file straight
-                // into it (one pass) and no RAM tier is needed; otherwise the RAM tier
-                // (default: one window) stages the next batch's weights so a fault is a
-                // one-pass RAM -> VRAM copy instead of a file read + copy
-                const size_t ram = env_size("LLAMA_VM_RAM");
-                if (ram != 0) {
-                    cfg.ram_capacity = align4k(ram);
-                } else if (vram_host_writable(cfg.vram_backend)) {
-                    cfg.ram_capacity = 0;
-                } else {
-                    cfg.ram_capacity = cfg.vram_capacity;
-                }
-                cfg.prefetch     = true;
-                pg = pager::from_gguf(gguf, cfg).release();
-            } else {
-                // capture mode: the loader's writes are captured into the RAM tier and
-                // swapped out as it fills; the tier defaults to the whole model (no
-                // paging) unless the operator dictates a smaller budget
-                const size_t ram  = env_size("LLAMA_VM_RAM");
-                const char * swap_e = std::getenv("LLAMA_VM_SWAP");
-                const std::string swap = (swap_e != nullptr && swap_e[0] != '\0') ? swap_e : "";
-                const size_t need = align4k(size);
-                cfg.ram_capacity = ram != 0 ? align4k(ram) : need;
-                if (cfg.ram_capacity < need && swap.empty()) {
-                    std::fprintf(stderr, "llama.vm GPU buffer: the RAM tier (%zu bytes) is below "
-                                         "the model size (%zu bytes), so set LLAMA_VM_SWAP to a "
-                                         "swap file path (or LLAMA_VM_GGUF to page from the model "
-                                         "file instead of capturing)\n", cfg.ram_capacity, need);
-                    return nullptr;
-                }
-                cfg.swap_file = swap;
-                pg = new pager(cfg);
-                // the per-tensor captured regions are attached in buf_init_tensor
-            }
+            pg = pager::from_gguf(gguf, cfg).release();
         } catch (const std::exception & e) {
             std::fprintf(stderr, "llama.vm GPU buffer: %s\n", e.what());
             delete pg;
@@ -321,8 +277,7 @@ namespace {
         }
 
         ctx * c = new ctx;
-        c->pg        = pg;
-        c->file_mode = !gguf.empty();
+        c->pg = pg;
         return ggml_backend_buffer_init(buft, buf_iface, c, size);
     }
 
@@ -964,9 +919,11 @@ namespace {
         return nullptr;
     }
 
-    // find the inner compute device for the LLAMA_VM_GPU target. the target is
-    // auto|hip|cuda|vulkan|cpu, optionally followed by a device index within the
-    // backend: "cuda1" selects the second CUDA device, "hip0" the first ROCm one
+    // find the inner compute device for the LLAMA_VM_GPU target. ROCm only:
+    // "hip" | "rocm" | "auto" select the first ROCm/HIP device, optionally
+    // followed by a device index within the backend ("hip1" = second ROCm
+    // device). "cpu" is accepted only as an explicit test backend. The inner
+    // backend library must already be loaded (llama.cpp built with GGML_HIP=ON).
     ggml_backend_dev_t find_inner_device() {
         const std::string target = gpu_target();
         std::string base = target;
@@ -976,42 +933,18 @@ namespace {
             idx = std::strtoul(base.c_str() + n0, nullptr, 10);
             base.resize(n0);
         }
-        const char * prefix = nullptr;
-        if (base == "hip") {
-            prefix = "ROCm";
-        } else if (base == "cuda") {
-            prefix = "CUDA";
-        } else if (base == "vulkan") {
-            prefix = "Vulkan";
-        } else if (base == "cpu") {
-            prefix = "CPU";
-        } else if (base == "mlx") {
-            prefix = "MLX";
-        }
-        if (prefix != nullptr) {
-            ggml_backend_dev_t dev = nth_device(prefix, idx);
-            if (dev == nullptr && base == "hip") {
-                // a HIP build registers its device as "ROCm"; retry with the bare name
-                dev = nth_device("HIP", idx);
+        if (base == "hip" || base == "rocm" || base == "auto") {
+            ggml_backend_dev_t dev = nth_device("ROCm", idx);
+            if (dev == nullptr) {
+                dev = nth_device("HIP", idx); // a HIP build may report "HIP"
             }
             return dev;
         }
-        if (base != "auto") {
-            std::fprintf(stderr, "llama.vm GPU backend: unknown LLAMA_VM_GPU target '%s' (use "
-                                 "auto|hip|cuda|vulkan|cpu|mlx, optionally with a device index, eg. cuda1); "
-                                 "falling back to auto\n", target.c_str());
+        if (base == "cpu") {
+            return nth_device("CPU", idx); // test-only host compute backend
         }
-        // auto: the first discrete or integrated GPU
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-            if (dev == &S().device || dev == &S().mem_device) {
-                continue;
-            }
-            const enum ggml_backend_dev_type t = ggml_backend_dev_type(dev);
-            if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                return dev;
-            }
-        }
+        std::fprintf(stderr, "llama.vm GPU backend: unknown LLAMA_VM_GPU target '%s' (use "
+                              "hip|rocm|auto, optionally with a device index, eg. hip1)\n", target.c_str());
         return nullptr;
     }
 
@@ -1029,49 +962,21 @@ namespace llama_vm {
         state & s = S();
         if (s.inner_dev == nullptr) {
             if (s.loading) {
-                // re-entered while we are loading the inner backend (ggml_backend_load can
-                // call back into ggml_gpu_reg via a shim); nothing to do, the outer frame
-                // will finish resolving inner_dev
+                // re-entered while resolving the inner device (ggml_backend_load can
+                // call back into ggml_gpu_reg via a shim); nothing to do, the outer
+                // frame will finish resolving inner_dev
                 return &s.reg;
             }
             s.loading = true;
-            
-            // load the inner backend library (eg. libggml-hip.so) from a separate build tree.
-            // Load it directly by path rather than ggml_backend_load_all_from_path: that
-            // helper re-reads GGML_BACKEND_PATH at its end, which would reload this shim and
-            // register the wrapper reg before inner_dev is resolved (0 devices).
-            const char * backend_dir = std::getenv("LLAMA_VM_BACKEND_DIR");
-            
-            if (backend_dir != nullptr && backend_dir[0] != '\0') {
-                if (!std::filesystem::is_directory(backend_dir)) {
-                    std::fprintf(stderr, "llama.vm GPU backend: LLAMA_VM_BACKEND_DIR '%s' is not a "
-                                         "directory; ignoring it (the inner backend must already be "
-                                         "loaded in the process)\n", backend_dir);
-                } else {
-                    const std::string target = gpu_target();
-                    const char * prefixes[] = { "libggml-hip-", "libggml-cuda-", "libggml-vulkan-", "libggml-cpu." };
-                    const char * prefix = nullptr;
-                    if (target == "hip")    prefix = prefixes[0];
-                    if (target == "cuda")   prefix = prefixes[1];
-                    if (target == "vulkan") prefix = prefixes[2];
-                    if (target == "cpu")    prefix = prefixes[3];
-                    if (prefix != nullptr) {
-                        for (const auto & entry : std::filesystem::directory_iterator(backend_dir)) {
-                            const std::string fn = entry.path().filename().string();
-                            if (fn.rfind(prefix, 0) == 0 && fn.rfind(".so") == fn.size() - 3) {
-                                ggml_backend_load(entry.path().string().c_str());
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            // the inner ROCm backend must already be loaded in the process
+            // (llama.cpp built with GGML_HIP=ON); there is no backend-directory
+            // fallback: one build tree, one device family
             s.inner_dev = find_inner_device();
             s.loading   = false;
             if (s.inner_dev == nullptr) {
                 std::fprintf(stderr, "llama.vm GPU backend: no %s device found (set LLAMA_VM_GPU to "
-                                     "hip/cuda/vulkan/cpu, and make sure the backend library is loaded)\n",
-                                     gpu_target().c_str());
+                                      "hip|rocm|auto, and make sure the ROCm backend library is loaded)\n",
+                                      gpu_target().c_str());
             }
         }
         return &s.reg;

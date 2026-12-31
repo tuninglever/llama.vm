@@ -14,31 +14,34 @@ Add temporary overlap checks over the page table (two pages with overlapping `[o
 
 `stats` (`get_stats()`) exposes faults/evictions/swap counters; `test_gguf` prints them on success, which makes regressions (e.g. unexpected swap traffic) visible.
 
-## After `git pull` in the llama.cpp clone, the ForthLLM patch can appear to "not fit"
+## After `git pull` in the llama.cpp clone, the type-66 patch can appear to "not fit"
 
-The patch creates three *new* files (`include/llama-forthllm.h`, `src/forthllm.cpp`, `tests/test-forthllm.cpp`); a pull discards the tracked edits but leaves those untracked files behind, and `git apply` refuses to create a file that already exists — so the whole patch is rejected with a misleading context error.
+`git apply` reports a context error when the upstream file has drifted. Re-roll
+`patches/ggml-type66-kimi-q1-0-stub.patch` against the new upstream, re-run
+`patches/apply-llama.cpp-patches.sh`, then rebuild the ggml libs + server in
+`build-hip`.
 
-Fix: delete the three untracked files, re-run `patches/apply-llama.cpp-patches.sh`, then rebuild the ggml libs + server in each platform's build dir.
+## ROCm device indices
 
-## CUDA device indices are not nvidia-smi indices
-
-The wrapper's `LLAMA_VM_GPU=cudaN` (and the VRAM window's device) select by the CUDA *runtime* device order, which on a multi-GPU box can differ from `nvidia-smi`'s bus ordering. On the P6000/3060 box, runtime `cuda0` = the RTX 3060 (12 GiB), `cuda1` = a P6000 (24 GiB) — the reverse of what the nvidia-smi index suggests.
-
-A `cudaMalloc failed: out of memory` on a card that `nvidia-smi` shows as mostly free usually means the window landed on the wrong (smaller) device. Verify with a `cudaGetDeviceProperties` probe, not nvidia-smi.
+The wrapper's `LLAMA_VM_GPU=hipN` (and the VRAM window's device) select by the
+ROCm runtime device order, which on a multi-GPU box can differ from
+`rocm-smi`'s ordering. Verify the window landed on the intended device with a
+`hipGetDeviceProperties` probe, not `rocm-smi` alone. On an iGPU, `rocm-smi`
+may report a small VRAM total while ggml reports the full unified-memory
+pool — that is expected (HMM), not a misconfiguration.
 
 ## Swap bugs found and fixed
 
-Two swap bugs were found during a swap audit (commit `eba05a6`):
+One swap bug was found during a swap audit (commit `eba05a6`):
 
-### Bug 1 — stale co-resident copy (silent corruption)
-`dirty` is per-page, not per-tier, so a `write()` to a page resident in both tiers left the other tier's copy stale. The gather fast path serves tier-resident bytes without re-checking, so `tensor_data(..., vram)` would return the pre-write bytes.
+### Stale co-resident copy (silent corruption)
+`dirty` is per-page, not per-tier, so a `write()` to a page resident in both
+tiers left the other tier's copy stale. The gather fast path serves
+tier-resident bytes without re-checking, so `tensor_data(..., vram)` would
+return the pre-write bytes.
 
-Fix: `pager::write()` now propagates the written bytes to the co-resident copy.
-
-### Bug 2 — crash recovery for captured regions (spurious "data missing")
-The `written` flag is in-memory only, so after a restart `read()`/`tensor_data()`/`tensor_data_range()` rejected pages whose data was actually sitting in the swap file.
-
-Fix: `impl::data_exists()` — written **or** resident in a tier **or** held in the swap file per the recovered validity bitmap.
+Fix: `pager::write()` now propagates the written bytes to the co-resident
+copy.
 
 ## Eviction policy: LRU only
 

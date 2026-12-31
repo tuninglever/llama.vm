@@ -9,7 +9,7 @@
 
 namespace llama_vm {
 
-    // parse a size with optional K/M/G suffix (binary, 1024-based), eg "64M".
+    // parse a size with optional K/M/G/T/P suffix (binary, 1024-based), eg "64M", "1T".
     // returns 0 for an empty or unparseable string
     inline size_t parse_size(const char * s) {
         if (s == nullptr || s[0] == '\0') {
@@ -25,6 +25,8 @@ namespace llama_vm {
             case 'K': case 'k': mult = 1ULL << 10;  break;
             case 'M': case 'm': mult = 1ULL << 20;  break;
             case 'G': case 'g': mult = 1ULL << 30;  break;
+            case 'T': case 't': mult = 1ULL << 40;  break;
+            case 'P': case 'p': mult = 1ULL << 50;  break;
             case '\0':          mult = 1;           break;
             default:            return 0;
         }

@@ -32,13 +32,15 @@ namespace llama_vm {
         // VRAM tier capacity in bytes, 0 = disabled
         size_t vram_capacity = 0;
 
-        // VRAM backend: "auto" | "hip" | "cuda" | "vulkan" | "cpu" (the first device of
-        // that type), or an exact device name (eg. "CUDA1") to pick a specific device.
-        // "cpu" allocates a plain host buffer, useful for testing paging logic without a GPU
-        std::string vram_backend = "auto";
+        // VRAM backend (ROCm only): "hip" | "rocm" | "auto" (the first ROCm/HIP
+        // device), or an exact device name (eg. "ROCm1") to pick a specific device.
+        // "cpu" allocates a plain host buffer, test-only
+        std::string vram_backend = "hip";
 
         // swap file path, empty = swap disabled
-        // dirty pages are written back here when evicted; clean pages fall back to the source file
+        // dirty pages (written via write()) are written back here when evicted;
+        // clean pages fall back to the source file. The ROCm file-mode GPU path
+        // never sets this: weights are read-only and fault from the GGUF file
         std::string swap_file;
 
         // prefetch the next sequential page in a background thread when a page faults in
@@ -133,22 +135,6 @@ namespace llama_vm {
         // attach a byte range of an arbitrary file as a named region
         void attach_region(const std::string & name, const std::string & file, size_t file_offset, size_t size,
                             const int64_t * ne = nullptr, int32_t ggml_type = -1);
-
-        // attach a region with no backing file: the data is written in via write()
-        // (or the buffer's set_tensor) and read back via read(). the RAM tier capacity
-        // must cover the whole region (host regions are never evicted), so this is the
-        // basis for a pager-backed host buffer
-        void attach_host_region(const std::string & name, size_t size,
-                                const int64_t * ne = nullptr, int32_t ggml_type = -1);
-
-        // attach a region with no backing file whose data is captured by write()
-        // (eg. model weights written into a GPU buffer at load time). unlike a host
-        // region it may exceed the tier capacity: once the data is written in, its
-        // pages are paged like file-backed pages (LRU eviction; a dirty page evicted
-        // from its last tier is swapped out, so a swap file must be configured for a
-        // region larger than the tiers)
-        void attach_captured_region(const std::string & name, size_t size,
-                                    const int64_t * ne = nullptr, int32_t ggml_type = -1);
 
         // base address of a tier's backing buffer; nullptr if the tier is disabled
         void * tier_base(tier t) const;

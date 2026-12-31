@@ -14,28 +14,33 @@ ctest --test-dir build --output-on-failure
 build/test_arena
 build/test_pager
 build/test_concurrent
-build/test_ggml_buffer
-build/test_captured
-build/test_gpu_buffer             # GPU buffer + wrapper backend, VRAM tier on a host buffer
-build/test_llama_integration      # needs libllama + a model (LLAMA_VM_TEST_MODEL)
+build/test_gguf               # needs LLAMA_VM_TEST_MODEL=/path/to/model.gguf
+build/test_vram               # needs LLAMA_VM_TEST_VRAM=1; cpu backend for tests
 LLAMA_VM_TEST_VRAM=1 LLAMA_VM_VRAM_BACKEND=cpu build/test_vram
-LLAMA_VM_TEST_MODEL=/path/to/model.gguf build/test_gguf
+build/test_gpu_buffer         # GPU buffer + wrapper, file mode on a synthetic GGUF
+                              # (inner compute backend: cpu, test-only)
 ```
+
+`test_gpu_buffer` is the file-mode end-to-end proof: it writes a synthetic
+GGUF, faults weights from disk through the wrapper, and verifies bit-exact
+graph results, evictions, and MoE expert-slice residency. `test_gguf`
+verifies every tensor of a real model through the pager and skips when no
+model is available.
 
 ## CLI Tools
 
 ```sh
 # Model info
-build/llama-vm info   <model.gguf> [--ram 64M] [--vram 32M] [--page 4M] [--backend cpu]
+build/llama-vm info   <model.gguf> [--ram 64M] [--vram 32M] [--page 4M] [--backend hip]
 
 # Verify pages
 build/llama-vm verify <model.gguf> [--ram 16M] [--vram 64M] [--tensor NAME]
 
 # Benchmark
-build/llama-vm bench  <model.gguf> [--ram 32M] [--vram 32M] [--backend cuda] [--pattern seq|rand] [--pass N] [--swap FILE]
+build/llama-vm bench  <model.gguf> [--ram 32M] [--vram 32M] [--backend hip] [--pattern seq|rand] [--pass N] [--swap FILE]
 
 # Page table
-build/llama-vm pages  <model.gguf> [--ram 64M] [--vram 32M] [--page 4M] [--backend cpu]
+build/llama-vm pages  <model.gguf> [--ram 64M] [--vram 32M] [--page 4M] [--backend hip]
 
 # Capacity plan
 build/llama-vm plan   <model.gguf> --ram AVAIL_RAM --vram AVAIL_VRAM
@@ -47,70 +52,41 @@ build/llama-vm tiered <model.gguf> --ram 1G --vram 1G --backend hip
 build/llama-vm demo
 ```
 
-`--backend cpu` runs the VRAM tier on a host buffer (useful without a GPU). Size arguments accept `K`/`M`/`G` suffixes.
+`--backend cpu` runs the VRAM tier on a host buffer (useful without a GPU).
+Size arguments accept `K`/`M`/`G`/`T`/`P` suffixes.
 
-## Model Testing
+## Model Testing (ROCm)
 
-Use three tiers of models to validate the MLX backend:
-
-### 1. Small Model Test (Basic Functionality)
-**Model:** GLM-5 UD-IQ2_XXS (~100-150 GB)
-**Purpose:** Verify basic MLX backend functionality with a model that fits in memory
+Use the ladder in [experiment-ladder.md](experiment-ladder.md). The
+regression baseline is a 28 GB Qwen3.6-27B Q8_0 through a 3 GiB window:
 
 ```bash
-export LLAMA_VM_GPU=mlx
-export LLAMA_VM_VRAM=160G
-export LLAMA_VM_GGUF=unsloth/GLM-5-GGUF/GLM-5-UD-IQ2_XXS-00001-of-00006.gguf
-llama-cli -m unsloth/GLM-5-GGUF/GLM-5-UD-IQ2_XXS-00001-of-00006.gguf \
-          --device LLAMA_VM_GPU -ot '.*=LLAMA_VM_GPU' -ngl 99 \
-          --n-predict 8 --prompt "Hi" --temp 0 --single-turn
+export LLAMA_VM_GPU=hip
+export LLAMA_VM_VRAM=3G
+export LLAMA_VM_GGUF=/path/to/model.gguf
+llama-server -m /path/to/model.gguf --device LLAMA_VM_GPU -ot '.*=LLAMA_VM_GPU' \
+             -ngl 99 --load-mode none --port 8123
 ```
 
-### 2. Medium Model Test (Demand Paging)
-**Model:** DeepSeek-V4-Flash Q4 (~200-250 GB)
-**Purpose:** Force demand paging with a smaller VRAM window
-
-```bash
-export LLAMA_VM_GPU=mlx
-export LLAMA_VM_VRAM=50G
-export LLAMA_VM_GGUF=ds4/gguf/DeepSeek-V4-Flash-Q4_K_M-00001-of-NN.gguf
-llama-cli -m ds4/gguf/DeepSeek-V4-Flash-Q4_K_M-00001-of-NN.gguf \
-          --device LLAMA_VM_GPU -ot '.*=LLAMA_VM_GPU' -ngl 99 \
-          --n-predict 8 --prompt "Hi" --temp 0 --single-turn
-```
-
-### 3. Huge Model Test (Scale)
-**Model:** Kimi-K3 UD-IQ1_M (~648.9 GB)
-**Purpose:** Demonstrate that even massive models can run with demand paging
-**Note:** Requires the ggml type 66 stub for `UD-Q1_0` quantization
-
-```bash
-export LLAMA_VM_GPU=mlx
-export LLAMA_VM_VRAM=32G
-export LLAMA_VM_GGUF=unsloth/Kimi-K3-GGUF/Kimi-K3-UD-IQ1_M-00001-of-00011.gguf
-llama-cli -m unsloth/Kimi-K3-GGUF/Kimi-K3-UD-IQ1_M-00001-of-00011.gguf \
-          --device LLAMA_VM_GPU -ot '.*=LLAMA_VM_GPU' -ngl 99 \
-          --n-predict 4 --prompt "Hi" --temp 0 --single-turn
-```
+Larger GGUF MoE models (70–150 GB, then ≥ 1 TiB on external NVMe) follow
+the ladder's go/no-go metrics: tokens/sec, fault bytes/token, faults,
+evictions, prefetch hit rate.
 
 ## Testing Notes
 
-- **Use `--single-turn`** with llama-cli to avoid the stdin-EOF prompt loop
-- **VRAM window size** is the key parameter - smaller windows force more demand paging
-- **Performance expectation:** Smaller windows will be slower due to more frequent page faults, but should still complete successfully
-- **Monitor pager stats** with `LLAMA_VM_DEBUG=1` to verify demand paging is working correctly
-
-## Expected Results
-
-| Test | Expected Outcome |
-|------|------------------|
-| Small model | Completes quickly, no or minimal page faults |
-| Medium model | Completes with visible page faults, demonstrates demand paging |
-| Huge model | Completes with heavy page faults, demonstrates scale of demand paging |
+- **Use `--single-turn`** with llama-cli to avoid the stdin-EOF prompt loop.
+- **VRAM window size** is the key parameter — smaller windows force more
+  demand paging.
+- **Performance expectation:** smaller windows will be slower due to more
+  frequent page faults, but should still complete successfully.
+- **Monitor pager stats** with `LLAMA_VM_DEBUG=1` to verify demand paging is
+  working correctly.
 
 ## Troubleshooting
 
-- If the model doesn't fit in the specified VRAM window, increase `LLAMA_VM_VRAM`
-- If you see "fatal error" messages, check that the ggml type 66 stub is built (for Kimi-K3)
-- If the model hangs, verify that `--single-turn` is used with llama-cli
-- Use `LLAMA_VM_DEBUG=1` to enable detailed logging for debugging
+- If the model doesn't fit in the specified VRAM window, increase
+  `LLAMA_VM_VRAM` (the window must cover the largest *plain* tensor).
+- If you see "fatal error" messages, check that the ggml type 66 stub is
+  built (for Kimi-K3 UD-Q1_0 models).
+- If a model hangs, verify that `--single-turn` is used with llama-cli.
+- Use `LLAMA_VM_DEBUG=1` to enable detailed logging for debugging.
