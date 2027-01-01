@@ -85,6 +85,25 @@ curl -s http://127.0.0.1:8123/completion \
 | `LLAMA_VM_GGML_PAGE_SIZE` | Pager page size in bytes (power of two ≥ 4 KiB; default 4 MiB) |
 | `LLAMA_VM_DEBUG` | `1` enables per-batch pager stats to `/tmp/llamavm_debug.log` |
 
+## Sizing Your Tiers
+
+The `llama-vm` CLI includes a capacity planner that tells you what budget to use for a given model:
+
+```bash
+# Compute recommended tier sizes for a model
+./build/llama-vm plan /path/to/model.gguf
+
+# With specific available memory
+./build/llama-vm plan /path/to/model.gguf --ram 32G --vram 8G
+```
+
+Output:
+```
+tier sizes: ram=28G vram=0G total=28G fits=true
+```
+
+Use these numbers to set `LLAMA_VM_RAM` and `LLAMA_VM_VRAM`. If you see a "tier capacity is too small" error, your tier is undersized — use the planner to find the right values. On an iGPU (host-writable window) the pager needs no RAM tier; the planner's RAM figure is for discrete-device staging.
+
 ## Key Considerations
 
 - **Window sizing:** `LLAMA_VM_VRAM` must be at least the largest *plain*
